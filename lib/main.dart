@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart'; // 引入谷歌字体库
 import 'package:firebase_core/firebase_core.dart'; // 引入云端核心
 import 'package:cloud_firestore/cloud_firestore.dart'; // 引入数据库
+import 'models/letter_model.dart';
+import 'services/letter_flow.dart';
 import 'widgets/letter_card.dart'; // 确保你之前创建了 widgets/letter_card.dart 文件
 import 'pages/compose_page.dart'; // 引入写信页面
 import 'pages/archive_page.dart'; //引入护照页
@@ -84,18 +86,7 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   bool _hasLetter = false;
   bool _isLoading = true;
-
-  // 记录当前信件的云端身份信息
-  String? _currentLetterId;
-  int _currentRelayCount = 0;
-  int _currentReplyCount = 0;
-  String _originalSenderId = '';
-
-  // 当前信件的内容
-  String _currentContent = "从前的日色变得慢，车，马，邮件都慢，一生只爱一个人。";
-  String _currentBookTitle = "从前慢";
-  String _currentAuthor = "木心";
-  String? _currentNote;
+  Letter? _currentLetter;
 
   @override
   void initState() {
@@ -105,6 +96,12 @@ class _HomePageState extends State<HomePage> {
 
   // --- 【全能邮差：带时间墙与目标寻址】 ---
   Future<void> _checkMailbox() async {
+    setState(() {
+      _isLoading = true;
+      _hasLetter = false;
+      _currentLetter = null;
+    });
+
     try {
       print("📮 邮差出发去云端找信...");
       String myUid = FirebaseAuth.instance.currentUser?.uid ?? '';
@@ -114,47 +111,133 @@ class _HomePageState extends State<HomePage> {
           .where('isFlying', isEqualTo: true)
           .where('arriveTime', isLessThanOrEqualTo: Timestamp.now())
           .orderBy('arriveTime', descending: true)
-          .limit(10) // 多拿几封，在本地挑出属于我的或者公共流浪的
+          .limit(25) // 多拿几封，在本地挑出属于我的或者公共流浪的
           .get();
 
-      if (snapshot.docs.isNotEmpty) {
-        // 在拿到的信里，找一封属于我或者属于大家的
-        var validDoc = snapshot.docs.cast<QueryDocumentSnapshot?>().firstWhere((
-          doc,
-        ) {
-          if (doc == null) return false;
-          final data = doc.data() as Map<String, dynamic>;
-          String target = data.containsKey('targetRecipient')
-              ? data['targetRecipient']
-              : 'ANY';
-          return target == 'ANY' || target == myUid;
-        }, orElse: () => null);
-
-        if (validDoc != null) {
-          final data = validDoc.data() as Map<String, dynamic>;
-          setState(() {
-            _currentLetterId = validDoc.id;
-            _currentContent = data['content'] ?? "（无字信）";
-            _currentBookTitle = data['bookTitle'] ?? "未知";
-            _currentAuthor = data['author'] ?? "佚名";
-            _currentNote = data['note'];
-
-            // 记下流浪数据，为倦鸟知还做准备
-            _currentRelayCount = data['relayCount'] ?? 0;
-            _currentReplyCount = data['replyCount'] ?? 0;
-            _originalSenderId = data['originalSenderId'] ?? '';
-
-            _isLoading = false;
-          });
-          print("✅ 邮差取回了一封信！");
-          return;
+      Letter? foundLetter;
+      for (final doc in snapshot.docs) {
+        final letter = Letter.fromSnapshot(doc);
+        if (LetterFlow.canCollect(letter, myUid)) {
+          foundLetter = letter;
+          break;
         }
       }
-      print("📭 天上的信还在飞，或者没有飘向你的信。");
-      setState(() => _isLoading = false);
+
+      if (!mounted) return;
+      setState(() {
+        _currentLetter = foundLetter;
+        _isLoading = false;
+      });
+
+      if (foundLetter != null) {
+        print("✅ 邮差取回了一封信！");
+      } else {
+        print("📭 天上的信还在飞，或者没有飘向你的信。");
+      }
     } catch (e) {
       print("❌ 邮差迷路了，取信失败: $e");
+      if (!mounted) return;
       setState(() => _isLoading = false);
+    }
+  }
+
+  Future<void> _archiveCurrentLetter() async {
+    final letter = _currentLetter;
+    if (letter == null) return;
+    final myUid = FirebaseAuth.instance.currentUser?.uid ?? '';
+
+    setState(() {
+      _hasLetter = false;
+      _currentLetter = null;
+    });
+
+    try {
+      final ref = FirebaseFirestore.instance
+          .collection('letters')
+          .doc(letter.id);
+      await FirebaseFirestore.instance.runTransaction((transaction) async {
+        final snapshot = await transaction.get(ref);
+        final data = snapshot.data();
+        if (data == null) {
+          throw StateError('Letter no longer exists.');
+        }
+
+        final freshLetter = Letter.fromMap(snapshot.id, data);
+        if (!LetterFlow.canCollect(freshLetter, myUid)) {
+          throw StateError('Letter is no longer collectable.');
+        }
+
+        transaction.update(
+          ref,
+          LetterFlow.archiveUpdate(uid: myUid, now: DateTime.now()),
+        );
+      });
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("信件已安静地收进你的私人抽屉。")),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("这封信已经不在这里了，邮差会重新寻找。")),
+      );
+      _checkMailbox();
+    }
+  }
+
+  Future<void> _relayCurrentLetter() async {
+    final letter = _currentLetter;
+    if (letter == null) return;
+    final myUid = FirebaseAuth.instance.currentUser?.uid ?? '';
+
+    setState(() {
+      _hasLetter = false;
+      _currentLetter = null;
+    });
+
+    final now = DateTime.now();
+    var isGoingHome = false;
+
+    try {
+      final ref = FirebaseFirestore.instance
+          .collection('letters')
+          .doc(letter.id);
+      await FirebaseFirestore.instance.runTransaction((transaction) async {
+        final snapshot = await transaction.get(ref);
+        final data = snapshot.data();
+        if (data == null) {
+          throw StateError('Letter no longer exists.');
+        }
+
+        final freshLetter = Letter.fromMap(snapshot.id, data);
+        if (!LetterFlow.canCollect(freshLetter, myUid)) {
+          throw StateError('Letter is no longer collectable.');
+        }
+
+        final plan = LetterFlow.buildRelayPlan(letter: freshLetter, now: now);
+        isGoingHome = plan.isGoingHome;
+
+        transaction.update(
+          ref,
+          LetterFlow.relayUpdate(letter: freshLetter, now: now),
+        );
+      });
+
+      final msg = isGoingHome
+          ? "它太累了。系统已指引它飞回最初的主人手中。"
+          : "已盖上沿途邮戳，它将继续飞往下一个城市。";
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(msg), backgroundColor: const Color(0xFF3E3C38)),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("这封信已经被风带走了，邮差会重新寻找。")),
+      );
+      _checkMailbox();
     }
   }
 
@@ -167,85 +250,37 @@ class _HomePageState extends State<HomePage> {
 
   @override
   Widget build(BuildContext context) {
+    final letter = _currentLetter;
+
     return Scaffold(
       body: Stack(
         children: [
           Center(
-            child: _hasLetter
+            child: _hasLetter && letter != null
                 // --- 【全新的分岔路口 UI】 ---
                 ? LetterCard(
-                    content: _currentContent,
-                    bookTitle: _currentBookTitle,
-                    author: _currentAuthor,
-                    note: _currentNote,
+                    content: letter.content,
+                    bookTitle: letter.bookTitle,
+                    author: letter.author,
+                    note: letter.note,
 
                     // 动作一：收进抽屉（归档）
-                    onArchive: () async {
-                      setState(() => _hasLetter = false);
-                      if (_currentLetterId != null) {
-                        String myUid =
-                            FirebaseAuth.instance.currentUser?.uid ?? '';
-
-                        await FirebaseFirestore.instance
-                            .collection('letters')
-                            .doc(_currentLetterId)
-                            .update({
-                              'isFlying': false,
-                              'archivedBy': myUid, // 【核心修复】：打上你的收藏专属钢印！
-                            });
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text("信件已安静地收进你的私人抽屉。")),
-                        );
-                      }
-                    },
+                    onArchive: _archiveCurrentLetter,
 
                     // 动作二：让它流浪（盖戳继续飞 / 倦鸟知还）
-                    onRelay: () async {
-                      setState(() => _hasLetter = false);
-                      if (_currentLetterId != null) {
-                        bool isGoingHome = false;
-                        String nextTarget = 'ANY';
-                        int newRelayCount = _currentRelayCount + 1;
-
-                        // 【倦鸟知还核心判决】：如果流浪达10次且无回复，强制飞回老家
-                        if (newRelayCount >= 10 && _currentReplyCount == 0) {
-                          isGoingHome = true;
-                          nextTarget = _originalSenderId;
-                        }
-
-                        // 模拟继续飞行的时长 (你可以随时改成 locationEngine 的真实测距)
-                        int flightMinutes = 240;
-                        DateTime newArriveTime = DateTime.now().add(
-                          Duration(minutes: flightMinutes),
-                        );
-
-                        await FirebaseFirestore.instance
-                            .collection('letters')
-                            .doc(_currentLetterId)
-                            .update({
-                              'isFlying': true,
-                              'relayCount': newRelayCount,
-                              'arriveTime': Timestamp.fromDate(newArriveTime),
-                              'targetRecipient': nextTarget,
-                            });
-
-                        String msg = isGoingHome
-                            ? "它太累了。系统已指引它飞回最初的主人手中。"
-                            : "已盖上沿途邮戳，它将继续飞往下一个城市。";
-
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(msg),
-                            backgroundColor: const Color(0xFF3E3C38),
-                          ),
-                        );
-                      }
-                    },
+                    onRelay: _relayCurrentLetter,
                   )
                 : GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTap: () {
                       if (_isLoading) return;
+                      if (_currentLetter == null) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text("今天还没有信降落，晚一点再来。")),
+                        );
+                        _checkMailbox();
+                        return;
+                      }
                       setState(() {
                         _hasLetter = true;
                       });
@@ -273,10 +308,12 @@ class _HomePageState extends State<HomePage> {
                                 ),
                               )
                             : Text(
-                                "(点击此处模拟收信)",
+                                _currentLetter == null
+                                    ? "(暂无来信，点击再听一听风声)"
+                                    : "(点击此处收信)",
                                 style: TextStyle(
                                   fontSize: 10,
-                                  color: Colors.grey[200],
+                                  color: Colors.grey[300],
                                 ),
                               ),
                       ],

@@ -1,74 +1,166 @@
 // 文件：lib/models/letter_model.dart
+import 'package:cloud_firestore/cloud_firestore.dart';
 
-/// 【新增】：邮戳印记 (The Postmark)
-/// 记录信件在现实世界中流转的每一个物理节点
+DateTime? _dateFromValue(Object? value) {
+  if (value == null) return null;
+  if (value is Timestamp) return value.toDate();
+  if (value is DateTime) return value;
+  return null;
+}
+
+Object? _timestampFromDate(DateTime? value) {
+  if (value == null) return null;
+  return Timestamp.fromDate(value);
+}
+
+/// 邮戳印记：记录信件每一次出发、抵达、收藏或返航。
 class Postmark {
-  final String location;  // 物理坐标：比如 "LOS ANGELES, CA" 或 "BROOKLYN, NY"
-  final DateTime time;    // 盖戳的现实时间
-  final String action;    // 动作类型："DEPARTED" (寄出) 或 "ARRIVED" (抵达)
+  final String location;
+  final DateTime time;
+  final String action;
 
-  Postmark({
+  const Postmark({
     required this.location,
     required this.time,
     required this.action,
   });
 
-  // （预留给未来的自己：为了能存进 Firebase，我们需要把它转成字典 Map）
+  factory Postmark.fromMap(Map<String, dynamic> data) {
+    return Postmark(
+      location: (data['location'] as String?)?.trim().isNotEmpty == true
+          ? data['location'] as String
+          : 'Unknown Region',
+      time:
+          _dateFromValue(data['time']) ??
+          DateTime.fromMillisecondsSinceEpoch(0),
+      action: (data['action'] as String?)?.trim().isNotEmpty == true
+          ? data['action'] as String
+          : 'UNKNOWN',
+    );
+  }
+
   Map<String, dynamic> toMap() {
     return {
       'location': location,
-      'time': time,
+      'time': Timestamp.fromDate(time),
       'action': action,
     };
   }
 }
 
-/// 【升级】：流浪的信 (The Traveling Letter)
+/// 流浪的信：Firestore `letters` 集合的应用层模型。
 class Letter {
-  final String id;           
-  final String content;      
-  final String bookTitle;    
-  final String author;       
-  final String? note;        
-  
-  // 【核心升级 1】：飞行日志（护照签证页）
-  // 这是一列不断变长的清单，记录了这封信去过哪里
-  final List<Postmark> routeHistory; 
-  
-  // 【核心升级 2】：当前这一站的飞行时长 (分钟)
-  // 因为每次接力传递的距离都不同，所以飞行时间是动态的
-  final int currentFlightDuration; 
+  final String id;
+  final String senderId;
+  final String originalSenderId;
+  final String content;
+  final String bookTitle;
+  final String author;
+  final String? note;
+  final DateTime? dispatchTime;
+  final DateTime? arriveTime;
+  final int flightDuration;
+  final double distance;
+  final bool isFlying;
+  final int relayCount;
+  final int replyCount;
+  final String targetRecipient;
+  final String? archivedBy;
+  final DateTime? archivedAt;
+  final List<Postmark> routeHistory;
 
-  Letter({
+  const Letter({
     required this.id,
+    required this.senderId,
+    required this.originalSenderId,
     required this.content,
     required this.bookTitle,
     required this.author,
     this.note,
+    this.dispatchTime,
+    this.arriveTime,
+    required this.flightDuration,
+    required this.distance,
+    required this.isFlying,
+    required this.relayCount,
+    required this.replyCount,
+    required this.targetRecipient,
+    this.archivedBy,
+    this.archivedAt,
     required this.routeHistory,
-    required this.currentFlightDuration,
   });
 
-  // --- 邮局的两个核心判别法则 ---
-
-  /// 法则一：它现在是在天上飞，还是在某人的桌子上？
-  bool get isFlying {
-    if (routeHistory.isEmpty) return false;
-    // 如果日志里的最后一个邮戳是 "DEPARTED" (寄出)，说明它正在大洋上空漫游
-    return routeHistory.last.action == 'DEPARTED';
+  factory Letter.fromSnapshot(QueryDocumentSnapshot<Map<String, dynamic>> doc) {
+    return Letter.fromMap(doc.id, doc.data());
   }
 
-  /// 法则二：如果它在天上飞，那它现在到了吗？(时间墙逻辑)
-  bool get hasArrived {
-    if (!isFlying) return true; // 如果最后一个邮戳已经是“抵达”，那它就在桌面上
+  factory Letter.fromMap(String id, Map<String, dynamic> data) {
+    final history = data['routeHistory'];
 
-    // 找到最后一个“寄出”邮戳的时间
-    final lastDepartureTime = routeHistory.last.time;
-    
-    // 抵达时间 = 寄出时间 + 这一站的飞行时长
-    final expectedArrivalTime = lastDepartureTime.add(Duration(minutes: currentFlightDuration));
-    
-    // 如果现实世界的当前时间，越过了预计抵达时间，这封信就“降落”了！
-    return DateTime.now().isAfter(expectedArrivalTime);
+    return Letter(
+      id: id,
+      senderId: data['senderId'] as String? ?? '',
+      originalSenderId:
+          (data['originalSenderId'] as String?) ??
+          (data['senderId'] as String?) ??
+          '',
+      content: data['content'] as String? ?? '（无字信）',
+      bookTitle: data['bookTitle'] as String? ?? '未知',
+      author: data['author'] as String? ?? '佚名',
+      note: data['note'] as String?,
+      dispatchTime: _dateFromValue(data['dispatchTime']),
+      arriveTime: _dateFromValue(data['arriveTime']),
+      flightDuration: (data['flightDuration'] as num?)?.toInt() ?? 0,
+      distance: (data['distance'] as num?)?.toDouble() ?? 0,
+      isFlying: data['isFlying'] as bool? ?? false,
+      relayCount: (data['relayCount'] as num?)?.toInt() ?? 0,
+      replyCount: (data['replyCount'] as num?)?.toInt() ?? 0,
+      targetRecipient: data['targetRecipient'] as String? ?? 'ANY',
+      archivedBy: data['archivedBy'] as String?,
+      archivedAt: _dateFromValue(data['archivedAt']),
+      routeHistory: history is List
+          ? history
+              .whereType<Map>()
+              .map((item) => Postmark.fromMap(Map<String, dynamic>.from(item)))
+              .toList()
+          : const [],
+    );
+  }
+
+  bool get hasArrived {
+    final arrival = arriveTime;
+    if (arrival == null) return false;
+    return !DateTime.now().isBefore(arrival);
+  }
+
+  bool canBeCollectedBy(String uid) {
+    if (uid.isEmpty || !isFlying || !hasArrived) return false;
+    if (targetRecipient == 'ANY') return senderId != uid;
+    return targetRecipient == uid;
+  }
+
+  Map<String, dynamic> toMap() {
+    final map = <String, dynamic>{
+      'senderId': senderId,
+      'originalSenderId': originalSenderId,
+      'content': content,
+      'bookTitle': bookTitle,
+      'author': author,
+      'note': note,
+      'dispatchTime': _timestampFromDate(dispatchTime),
+      'arriveTime': _timestampFromDate(arriveTime),
+      'flightDuration': flightDuration,
+      'distance': distance,
+      'isFlying': isFlying,
+      'relayCount': relayCount,
+      'replyCount': replyCount,
+      'targetRecipient': targetRecipient,
+      'archivedBy': archivedBy,
+      'archivedAt': _timestampFromDate(archivedAt),
+      'routeHistory': routeHistory.map((postmark) => postmark.toMap()).toList(),
+    };
+
+    map.removeWhere((_, value) => value == null);
+    return map;
   }
 }

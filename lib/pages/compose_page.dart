@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart'; // 引入云端数据库
 import '../services/logistics_engine.dart'; // 引入我们刚才写的物流引擎
 import 'package:firebase_auth/firebase_auth.dart';
+import '../services/letter_flow.dart';
 import '../services/location_engine.dart';
 
 class ComposePage extends StatefulWidget {
@@ -105,14 +106,8 @@ class _ComposePageState extends State<ComposePage> {
                           Duration(minutes: minutes),
                         );
 
-                        // 邮戳里也用上真实的目的地名字
-                        Map<String, dynamic> firstPostmark = {
-                          'location': destinationName,
-                          'time': Timestamp.fromDate(now),
-                          'action': 'DEPARTED',
-                        };
-
                         // 最终的起飞提示词
+                        if (!mounted) return;
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(
                             content: Text(
@@ -131,28 +126,34 @@ class _ComposePageState extends State<ComposePage> {
 
                           await FirebaseFirestore.instance
                               .collection('letters')
-                              .add({
-                                'senderId': currentUid,
-                                'originalSenderId': currentUid, // 永远记住老家主人的灵魂ID
-                                'relayCount': 0,                // 已经流浪了多少站
-                                'replyCount': 0,                // 收到过多少回复
-                                'targetRecipient': 'ANY',       // 默认谁都能收；如果是返航，就填老家主人的ID
-                                'content': content,
-                                'bookTitle': book,
-                                'author': author,
-                                'note': note,
-                                'dispatchTime': FieldValue.serverTimestamp(),
-                                'arriveTime': Timestamp.fromDate(arriveTime),
-                                'flightDuration': minutes,
-                                'distance': realDistance, // 存入真实的公里数！
-                                'isFlying': true,
-                                'routeHistory': [firstPostmark],
-                              });
+                              .add(
+                                LetterFlow.createLetterMap(
+                                  senderId: currentUid,
+                                  content: content,
+                                  bookTitle: book,
+                                  author: author,
+                                  note: note,
+                                  now: now,
+                                  arriveTime: arriveTime,
+                                  flightDuration: minutes,
+                                  distance: realDistance,
+                                  destinationName: destinationName,
+                                ),
+                              );
                           print("✅ 真实测距的信件已升空！");
                         } catch (e) {
                           print("❌ 投递失败: $e");
+                          if (!mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text("投递失败了，先别合上信纸，再试一次。"),
+                              backgroundColor: Colors.redAccent,
+                            ),
+                          );
+                          return;
                         }
 
+                        if (!mounted) return;
                         Navigator.pop(context, {
                           'content': content,
                           'bookTitle': book,
@@ -161,14 +162,11 @@ class _ComposePageState extends State<ComposePage> {
                         });
                       },
 
-                      child: const Text(
-                        "放飞",
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.bold,
-                          letterSpacing: 2.0,
-                          color: Color(0xFF3E3C38),
-                        ),
+                      child: const Icon(
+                        Icons.send_rounded,
+                        size: 28,
+                        color: Color(0xFF3E3C38),
+                        semanticLabel: '放飞',
                       ),
                     ),
                   ],
